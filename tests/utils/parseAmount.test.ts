@@ -1,8 +1,16 @@
 import { describe, expect, it } from 'vitest';
+import { ValidationError } from '../../src/errors/validationError.ts';
 import { formatAmount } from '../../src/utils/formatAmount.ts';
 import { parseAmount } from '../../src/utils/parseAmount.ts';
 
 describe('parseAmount', () => {
+  it('文字列以外の金額を拒否する', () => {
+    // @ts-expect-error JavaScript から数値を渡した場合を検証する
+    const run = () => parseAmount(123, 6);
+    expect(run).toThrow(ValidationError);
+    expect(run).toThrow(expect.objectContaining({ code: 'INVALID_AMOUNT_TYPE' }));
+  });
+
   it.each([
     ['42', 0, 42n],
     ['0', 0, 0n],
@@ -25,7 +33,9 @@ describe('parseAmount', () => {
     ['1.2345670', 6],
     ['0.0000000000000000001', 18],
   ])('金額 %s が小数桁数 %i を超えたら丸めずに拒否する', (amount, decimals) => {
-    expect(() => parseAmount(amount, decimals)).toThrow(RangeError);
+    const run = () => parseAmount(amount, decimals);
+    expect(run).toThrow(ValidationError);
+    expect(run).toThrow(expect.objectContaining({ code: 'AMOUNT_PRECISION_EXCEEDED' }));
   });
 
   it.each([
@@ -45,11 +55,15 @@ describe('parseAmount', () => {
     '.5',
     '1.',
   ])('不正な形式の金額 %j を拒否する', (amount) => {
-    expect(() => parseAmount(amount, 6)).toThrow(TypeError);
+    const run = () => parseAmount(amount, 6);
+    expect(run).toThrow(ValidationError);
+    expect(run).toThrow(expect.objectContaining({ code: 'INVALID_AMOUNT_FORMAT' }));
   });
 
   it.each([-1, 256, 1.5])('不正な小数桁数 %s を拒否する', (decimals) => {
-    expect(() => parseAmount('1', decimals)).toThrow(RangeError);
+    const run = () => parseAmount('1', decimals);
+    expect(run).toThrow(ValidationError);
+    expect(run).toThrow(expect.objectContaining({ code: 'INVALID_DECIMALS' }));
   });
 
   it('上限の1024文字まで正確に変換する', () => {
@@ -57,7 +71,9 @@ describe('parseAmount', () => {
   });
 
   it('上限を超える1025文字の入力を拒否する', () => {
-    expect(() => parseAmount('9'.repeat(1025), 0)).toThrow(RangeError);
+    const run = () => parseAmount('9'.repeat(1025), 0);
+    expect(run).toThrow(ValidationError);
+    expect(run).toThrow(expect.objectContaining({ code: 'AMOUNT_TOO_LONG' }));
   });
 });
 

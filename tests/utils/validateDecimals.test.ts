@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ValidationError } from '../../src/errors/validationError.ts';
 import { validateDecimals } from '../../src/utils/validateDecimals.ts';
 
 describe('validateDecimals', () => {
@@ -16,6 +17,8 @@ describe('validateDecimals', () => {
     Number.MAX_SAFE_INTEGER,
     Number.MAX_SAFE_INTEGER + 1,
   ])('不正な小数桁数 %s を拒否する', (decimals) => {
-    expect(() => validateDecimals(decimals)).toThrow(RangeError);
+    const run = () => validateDecimals(decimals);
+    expect(run).toThrow(ValidationError);
+    expect(run).toThrow(expect.objectContaining({ code: 'INVALID_DECIMALS' }));
   });
 });

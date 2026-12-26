@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ValidationError } from '../../src/errors/validationError.ts';
 import { formatAmount } from '../../src/utils/formatAmount.ts';
 
 describe('formatAmount', () => {
@@ -20,6 +21,8 @@ describe('formatAmount', () => {
   });
 
   it.each([-1, 256, 1.5])('不正な小数桁数 %s を拒否する', (decimals) => {
-    expect(() => formatAmount(1n, decimals)).toThrow(RangeError);
+    const run = () => formatAmount(1n, decimals);
+    expect(run).toThrow(ValidationError);
+    expect(run).toThrow(expect.objectContaining({ code: 'INVALID_DECIMALS' }));
   });
 });

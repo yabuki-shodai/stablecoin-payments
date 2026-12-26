@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ValidationError } from '../../src/errors/validationError.ts';
 import { parsePaymentAmount } from '../../src/utils/parseAmount.ts';
 
 describe('parsePaymentAmount', () => {
@@ -10,10 +11,14 @@ describe('parsePaymentAmount', () => {
   });
 
   it.each(['0', '0.000000', '000.00'])('ゼロの決済金額 %s を拒否する', (amount) => {
-    expect(() => parsePaymentAmount(amount, 6)).toThrow(RangeError);
+    const run = () => parsePaymentAmount(amount, 6);
+    expect(run).toThrow(ValidationError);
+    expect(run).toThrow(expect.objectContaining({ code: 'AMOUNT_NOT_POSITIVE' }));
   });
 
   it('負の決済金額を拒否する', () => {
-    expect(() => parsePaymentAmount('-1', 6)).toThrow(TypeError);
+    const run = () => parsePaymentAmount('-1', 6);
+    expect(run).toThrow(ValidationError);
+    expect(run).toThrow(expect.objectContaining({ code: 'INVALID_AMOUNT_FORMAT' }));
   });
 });
