@@ -4,7 +4,10 @@ export type ValidationErrorCode =
   | 'AMOUNT_TOO_LONG'
   | 'AMOUNT_PRECISION_EXCEEDED'
   | 'AMOUNT_NOT_POSITIVE'
-  | 'INVALID_DECIMALS';
+  | 'INVALID_DECIMALS'
+  | 'INVALID_ADDRESS'
+  | 'INVALID_TX_ID'
+  | 'AMOUNT_OUT_OF_RANGE';
 
 export class ValidationError extends Error {
   readonly code: ValidationErrorCode;
