@@ -6,6 +6,7 @@ export type ValidationErrorCode =
   | 'AMOUNT_NOT_POSITIVE'
   | 'INVALID_DECIMALS'
   | 'INVALID_ADDRESS'
+  | 'INVALID_CONFIRMATIONS'
   | 'INVALID_TX_ID'
   | 'AMOUNT_OUT_OF_RANGE';
 

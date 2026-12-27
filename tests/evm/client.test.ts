@@ -77,7 +77,22 @@ describe('getBalance', () => {
   });
 });
 
+describe('confirmations', () => {
+  it.each([0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 'latest', '1', null])(
+    '不正な設定 %s を拒否する',
+    (confirmations) => {
+      expect(() => {
+        // @ts-expect-error JavaScript からの不正な値も検証する
+        new EvmClient({ chain: polygon, confirmations });
+      }).toThrow(
+        expect.objectContaining({ name: 'ValidationError', code: 'INVALID_CONFIRMATIONS' }),
+      );
+    },
+  );
+});
+
 describe('verifyPayment', () => {
+  const block = { number: '0x10', hash: '0x' + 'c'.repeat(64) };
   const topic = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
   const log = {
     address: token.address,
@@ -86,6 +101,7 @@ describe('verifyPayment', () => {
     logIndex: '0x7',
   };
   const receipt = {
+    blockHash: block.hash,
     transactionHash: verification.txId,
     status: '0x1',
     blockNumber: '0x10',
@@ -94,15 +110,98 @@ describe('verifyPayment', () => {
 
   it('確定した送金の実際のログ番号を返す', async () => {
     const fetch = mockRpc({
-      eth_getBlockByNumber: { number: '0x10' },
+      eth_getBlockByNumber: block,
       eth_getTransactionReceipt: { ...receipt, logs: [{ ...log, address: from }, log] },
     });
     expect(await client.verifyPayment(verification)).toEqual({ status: 'verified', eventIndex: 7 });
-    expect(JSON.parse(fetch.mock.calls[0]![1].body).params).toEqual(['finalized', false]);
+    expect(JSON.parse(fetch.mock.calls[1]![1].body).params).toEqual(['finalized', false]);
   });
 
   it.each([
-    ['レシート未取得', null, 'pending'],
+    [1, '0xf', 'pending'],
+    [1, '0x10', 'verified'],
+    [3, '0x11', 'pending'],
+    [3, '0x12', 'verified'],
+  ] as const)('%i 承認で最新ブロックが %s なら %s', async (confirmations, latest, status) => {
+    const fetch = mockRpc({
+      eth_getTransactionReceipt: receipt,
+      eth_blockNumber: latest,
+      eth_getBlockByNumber: block,
+    });
+    const evm = new EvmClient({ chain: polygon, confirmations });
+    expect(await evm.verifyPayment(verification)).toMatchObject({ status });
+    expect(fetch.mock.calls.map(([, options]) => JSON.parse(options.body).method)).toEqual([
+      'eth_getTransactionReceipt',
+      'eth_blockNumber',
+      ...(status === 'verified' ? ['eth_getBlockByNumber'] : []),
+    ]);
+  });
+
+  it.each(['safe', 'finalized'] as const)('%s の高さに達するまで待つ', async (confirmations) => {
+    const evm = new EvmClient({ chain: polygon, confirmations });
+    const fetch = mockRpc({
+      eth_getTransactionReceipt: receipt,
+      eth_getBlockByNumber: { ...block, number: '0xf' },
+    });
+    expect(await evm.verifyPayment(verification)).toEqual({ status: 'pending' });
+    expect(JSON.parse(fetch.mock.calls[1]![1].body).params).toEqual([confirmations, false]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('safe が取引より先なら収録時の高さでブロックを照合する', async () => {
+    const evm = new EvmClient({ chain: polygon, confirmations: 'safe' });
+    const fetch = mockRpc({ eth_getBlockByNumber: block });
+    fetch
+      .mockResolvedValueOnce(Response.json({ result: receipt }))
+      .mockResolvedValueOnce(
+        Response.json({ result: { number: '0x11', hash: '0x' + 'd'.repeat(64) } }),
+      );
+    expect(await evm.verifyPayment(verification)).toEqual({ status: 'verified', eventIndex: 7 });
+    expect(JSON.parse(fetch.mock.calls[2]![1].body).params).toEqual(['0x10', false]);
+  });
+
+  it.each(['safe', 'finalized'] as const)(
+    '%s が取得できないときは例外を伝える',
+    async (confirmations) => {
+      const evm = new EvmClient({ chain: polygon, confirmations });
+      const fetch = mockRpc({ eth_getTransactionReceipt: receipt, eth_getBlockByNumber: null });
+      await expect(evm.verifyPayment(verification)).rejects.toMatchObject({
+        name: 'BlockNotFoundError',
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('1 承認でも入金内容が一致しなければ失敗する', async () => {
+    const evm = new EvmClient({ chain: polygon, confirmations: 1 });
+    mockRpc({
+      eth_getTransactionReceipt: { ...receipt, logs: [] },
+      eth_blockNumber: '0x10',
+      eth_getBlockByNumber: block,
+    });
+    expect(await evm.verifyPayment(verification)).toMatchObject({ status: 'failed' });
+  });
+
+  it('レシートがなければブロックを取得しない', async () => {
+    const fetch = mockRpc({ eth_getTransactionReceipt: null });
+    expect(await client.verifyPayment(verification)).toEqual({ status: 'pending' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([1, 'safe', 'finalized'] as const)(
+    '%s でブロック再編成を検知したら再確認する',
+    async (confirmations) => {
+      const evm = new EvmClient({ chain: polygon, confirmations });
+      mockRpc({
+        eth_getTransactionReceipt: receipt,
+        eth_blockNumber: '0x10',
+        eth_getBlockByNumber: { ...block, hash: '0x' + 'd'.repeat(64) },
+      });
+      expect(await evm.verifyPayment(verification)).toEqual({ status: 'pending' });
+    },
+  );
+
+  it.each([
     ['ブロック未確定', { ...receipt, blockNumber: '0x11' }, 'pending'],
     ['取引失敗', { ...receipt, status: '0x0' }, 'failed'],
     ['削除済みのログ', { ...receipt, logs: [{ ...log, removed: true }] }, 'failed'],
@@ -111,13 +210,13 @@ describe('verifyPayment', () => {
     ['宛先違い', { ...receipt, logs: [{ ...log, topics: [topic, pad(to), pad(from)] }] }, 'failed'],
     ['自己送金', { ...receipt, logs: [{ ...log, topics: [topic, pad(to), pad(to)] }] }, 'failed'],
   ])('%s の場合は対応するステータスを返す', async (_, result, status) => {
-    mockRpc({ eth_getBlockByNumber: { number: '0x10' }, eth_getTransactionReceipt: result });
+    mockRpc({ eth_getBlockByNumber: block, eth_getTransactionReceipt: result });
     expect(await client.verifyPayment(verification)).toMatchObject({ status });
   });
 
   it('別の取引のレシートが返された場合は例外にする', async () => {
     mockRpc({
-      eth_getBlockByNumber: { number: '0x10' },
+      eth_getBlockByNumber: block,
       eth_getTransactionReceipt: { ...receipt, transactionHash: '0x' + 'b'.repeat(64) },
     });
     await expect(client.verifyPayment(verification)).rejects.toThrow(/hash mismatch/i);
@@ -134,7 +233,7 @@ describe('verifyPayment', () => {
       'fetch',
       vi
         .fn()
-        .mockResolvedValueOnce(Response.json({ jsonrpc: '2.0', id: 1, result: { number: '0x10' } }))
+        .mockResolvedValueOnce(Response.json({ jsonrpc: '2.0', id: 1, result: receipt }))
         .mockResolvedValueOnce(
           Response.json({
             jsonrpc: '2.0',
