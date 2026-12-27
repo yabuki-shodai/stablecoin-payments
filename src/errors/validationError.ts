@@ -5,9 +5,10 @@ export type ValidationErrorCode =
   | 'AMOUNT_PRECISION_EXCEEDED'
   | 'AMOUNT_NOT_POSITIVE'
   | 'INVALID_DECIMALS'
+  | 'INVALID_TOKEN'
   | 'INVALID_ADDRESS'
-  | 'INVALID_CONFIRMATIONS'
-  | 'INVALID_TX_ID'
+  | 'INVALID_BLOCK_RANGE'
+  | 'MISSING_TRANSFER_FILTER'
   | 'AMOUNT_OUT_OF_RANGE';
 
 export class ValidationError extends Error {

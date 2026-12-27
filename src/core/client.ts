@@ -1,12 +1,12 @@
 import type {
   BalanceParams,
+  FindTransfersParams,
   PaymentParams,
-  VerificationParams,
-  VerificationResult,
+  Transfer,
 } from '../types/index.ts';
 
 export abstract class BaseClient<Transaction> {
   abstract createPayment(params: PaymentParams): Promise<Transaction>;
   abstract getBalance(params: BalanceParams): Promise<string>;
-  abstract verifyPayment(params: VerificationParams): Promise<VerificationResult>;
+  abstract findTransfers(params: FindTransfersParams): Promise<Transfer[]>;
 }
