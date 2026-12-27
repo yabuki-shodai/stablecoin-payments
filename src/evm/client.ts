@@ -6,6 +6,7 @@ import {
   http,
   isAddressEqual,
   isHash,
+  parseAbiItem,
   parseEventLogs,
   TransactionReceiptNotFoundError,
   type Address,
@@ -25,7 +26,6 @@ import type {
 } from '../types/index.ts';
 import { formatAmount } from '../utils/formatAmount.ts';
 import { validateAddress, validatePayment, validateToken } from './utils/index.ts';
-import { watchPayment } from './watchPayment.ts';
 
 export type EvmClientConfig = {
   chain: Chain;
@@ -35,6 +35,10 @@ export type EvmClientConfig = {
 };
 
 export type EvmTransaction = { to: Address; data: Hex; value: bigint };
+
+const transfer = parseAbiItem(
+  'event Transfer(address indexed from, address indexed to, uint256 value)',
+);
 
 export class EvmClient extends BaseClient<EvmTransaction> {
   private readonly rpc: PublicClient;
@@ -87,12 +91,93 @@ export class EvmClient extends BaseClient<EvmTransaction> {
   }
 
   watchPayment(params: WatchPaymentParams): () => void {
-    return watchPayment(
-      this.rpc,
-      this.confirmations,
-      (input, candidate) => this.verifyTransfer(input, candidate),
-      params,
-    );
+    const { fromBlock, pollingInterval = 4000, onPayment, onError } = params;
+    const payment = { to: params.to, token: { ...params.token }, amount: params.amount };
+    const { contract, recipient, units } = validatePayment(payment);
+    if (typeof fromBlock !== 'bigint' || fromBlock < 0n) throw new RangeError('Invalid fromBlock');
+    if (!Number.isInteger(pollingInterval) || pollingInterval < 1 || pollingInterval > 2147483647)
+      throw new RangeError('Invalid pollingInterval');
+    if (typeof onPayment !== 'function' || typeof onError !== 'function')
+      throw new TypeError('Expected onPayment and onError callbacks');
+
+    let next = fromBlock;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    function stop() {
+      stopped = true;
+      clearTimeout(timer);
+    }
+
+    const scan = async () => {
+      if ((await this.rpc.getChainId()) !== this.rpc.chain?.id)
+        throw new Error('Unexpected RPC chain');
+      if (stopped) return;
+      // Only advance past blocks that meet the client's confirmation policy.
+      const latest =
+        typeof this.confirmations === 'number'
+          ? (await this.rpc.getBlockNumber({ cacheTime: 0 })) - BigInt(this.confirmations) + 1n
+          : (await this.rpc.getBlock({ blockTag: this.confirmations })).number;
+      if (latest == null) throw new Error('Missing block number');
+      while (!stopped && next <= latest) {
+        const end = next + 499n < latest ? next + 499n : latest;
+        const logs = await this.rpc.getLogs({
+          address: contract,
+          event: transfer,
+          args: { to: recipient },
+          fromBlock: next,
+          toBlock: end,
+          strict: true,
+        });
+        let retryFrom: bigint | undefined;
+        for (const log of logs) {
+          if (stopped) return;
+          if (
+            log.removed ||
+            !isAddressEqual(log.address, contract) ||
+            !isAddressEqual(log.args.to, recipient) ||
+            isAddressEqual(log.args.from, recipient) ||
+            log.args.value !== units
+          )
+            continue;
+          const { transactionHash: txId, logIndex: eventIndex, blockNumber } = log;
+          if (
+            !isHash(txId) ||
+            eventIndex == null ||
+            blockNumber == null ||
+            blockNumber < next ||
+            blockNumber > end
+          )
+            throw new Error('Invalid transfer log');
+          const candidate = { txId, eventIndex, blockNumber };
+          const result = await this.verifyTransfer({ ...payment, txId }, candidate);
+          if (result.status === 'verified') return candidate;
+          // Re-read pending blocks so a replacement transfer after a reorg can be found.
+          if (result.status === 'pending' && (retryFrom === undefined || blockNumber < retryFrom))
+            retryFrom = blockNumber;
+        }
+        next = retryFrom ?? end + 1n;
+        if (retryFrom !== undefined) return;
+      }
+    };
+
+    async function poll() {
+      const match = await scan().catch((error: unknown) => {
+        if (!stopped) onError(error);
+      });
+      if (stopped) return;
+      if (!match) {
+        timer = setTimeout(poll, pollingInterval);
+        return;
+      }
+      stop();
+      try {
+        await onPayment(match);
+      } catch (error) {
+        onError(error);
+      }
+    }
+    void poll();
+    return stop;
   }
 
   async verifyPayment(params: VerificationParams): Promise<VerificationResult> {
