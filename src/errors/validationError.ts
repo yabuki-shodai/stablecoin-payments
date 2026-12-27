@@ -8,6 +8,8 @@ export type ValidationErrorCode =
   | 'INVALID_ADDRESS'
   | 'INVALID_CONFIRMATIONS'
   | 'INVALID_TX_ID'
+  | 'INVALID_BLOCK_NUMBER'
+  | 'INVALID_BLOCK_RANGE'
   | 'AMOUNT_OUT_OF_RANGE';
 
 export class ValidationError extends Error {

@@ -4,6 +4,6 @@ import { validateDecimals } from '../../utils/validateDecimals.ts';
 import { validateAddress } from './validateAddress.ts';
 
 export function validateToken(token: Token): Address {
-  validateDecimals(token.decimals);
+  validateDecimals(token?.decimals);
   return validateAddress(token.address);
 }
