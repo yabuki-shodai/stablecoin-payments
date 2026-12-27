@@ -1,17 +1,21 @@
 # stablecoin-payments
 
-EVMチェーン上のERC-20送金を扱うTypeScript SDKです。
+**English** · [日本語](README.ja.md)
 
-**QR決済の実装は [examples/nextjs/src/lib/payment.ts](examples/nextjs/src/lib/payment.ts) から読めます。** 冒頭にSDKの初期化、QRコード用の金額変換、入金検証をまとめています。後半は外部ウォレットからの送金を自動で見つけるためのviemの処理です。
+A TypeScript SDK for preparing ERC-20 transfers, checking balances, and verifying payments on EVM chains.
 
-[Next.jsサンプルを起動する](examples/nextjs/README.md)
+[Run the Next.js example](examples/nextjs/README.md) to try QR payments with JPYC or USDC. The buyer scans a QR code and sends the payment from their wallet. The app finds the transfer with viem and verifies it with the SDK.
 
-## SDKの主なメソッド
+[See the payment code](examples/nextjs/src/lib/payment.ts) for SDK initialization, amount conversion, and payment verification.
 
-| やりたいこと     | [EvmClient](src/evm/client.ts) のメソッド    | 戻り値                                                   |
-| ---------------- | -------------------------------------------- | -------------------------------------------------------- |
-| 送金データを作る | `createPayment({ to, token, amount })`       | 未署名のトランザクション                                 |
-| 残高を取得する   | `getBalance({ address, token })`             | トークン単位の残高を表す文字列                           |
-| 入金を確かめる   | `verifyPayment({ to, token, amount, txId })` | `pending`、`verified`、`failed` のいずれかを含む検証結果 |
+## EvmClient
 
-金額はトークン単位の文字列で渡します。たとえば1 USDCなら `amount: '1'` です。サンプルでは外部ウォレットが署名と送信を行い、アプリは検出した取引を `verifyPayment()` で確認します。
+| Task               | [Method](src/evm/client.ts)                  | Result                                                   |
+| ------------------ | -------------------------------------------- | -------------------------------------------------------- |
+| Prepare a transfer | `createPayment({ to, token, amount })`       | An unsigned transaction                                  |
+| Check a balance    | `getBalance({ address, token })`             | A string in token units                                  |
+| Verify a payment   | `verifyPayment({ to, token, amount, txId })` | An object with status `pending`, `verified`, or `failed` |
+
+Pass amounts as strings in token units. For example, use `amount: '1'` for 1 USDC. For verification, pass the transaction hash as `txId`.
+
+By default, `verifyPayment()` returns `pending` until the transaction's block is finalized. You can set `confirmations` to `'safe'` or a positive integer when creating the client.
