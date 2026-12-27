@@ -23,6 +23,7 @@ import type {
 } from '../types/index.ts';
 import { formatAmount } from '../utils/formatAmount.ts';
 import { validateAddress, validatePayment, validateToken } from './utils/index.ts';
+import { watchPayment, type WatchedPayment, type WatchPaymentParams } from './watchPayment.ts';
 
 export type EvmClientConfig = {
   chain: Chain;
@@ -83,7 +84,23 @@ export class EvmClient extends BaseClient<EvmTransaction> {
     return formatAmount(balance, token.decimals);
   }
 
+  watchPayment(params: WatchPaymentParams): () => void {
+    return watchPayment(
+      this.rpc,
+      this.confirmations,
+      (input, candidate) => this.verifyTransfer(input, candidate),
+      params,
+    );
+  }
+
   async verifyPayment(params: VerificationParams): Promise<VerificationResult> {
+    return this.verifyTransfer(params);
+  }
+
+  private async verifyTransfer(
+    params: VerificationParams,
+    candidate?: WatchedPayment,
+  ): Promise<VerificationResult> {
     const { recipient, contract, units } = validatePayment(params);
     const { txId } = params;
     if (!isHash(txId)) {
@@ -105,6 +122,7 @@ export class EvmClient extends BaseClient<EvmTransaction> {
       throw new Error('Transaction hash mismatch in RPC response');
     }
     const { blockNumber } = receipt;
+    if (candidate && candidate.blockNumber !== blockNumber) return { status: 'pending' };
     let block;
     if (typeof this.confirmations === 'number') {
       const latest = await this.rpc.getBlockNumber({ cacheTime: 0 });
@@ -137,7 +155,8 @@ export class EvmClient extends BaseClient<EvmTransaction> {
       logs: receipt.logs.filter((log) => !log.removed && isAddressEqual(log.address, contract)),
     });
     const match = transfers.find(
-      ({ args }) =>
+      ({ args, logIndex }) =>
+        (!candidate || candidate.eventIndex === logIndex) &&
         isAddressEqual(args.to, recipient) &&
         !isAddressEqual(args.from, recipient) &&
         args.value === units,

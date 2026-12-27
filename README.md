@@ -15,7 +15,31 @@ A TypeScript SDK for preparing ERC-20 transfers, checking balances, and verifyin
 | Prepare a transfer | `createPayment({ to, token, amount })`       | An unsigned transaction                                  |
 | Check a balance    | `getBalance({ address, token })`             | A string in token units                                  |
 | Verify a payment   | `verifyPayment({ to, token, amount, txId })` | An object with status `pending`, `verified`, or `failed` |
+| Watch for payment  | `watchPayment(params)`                       | A function that stops the watcher                        |
 
 Pass amounts as strings in token units. For example, use `amount: '1'` for 1 USDC. For verification, pass the transaction hash as `txId`.
 
 By default, `verifyPayment()` returns `pending` until the transaction's block is finalized. You can set `confirmations` to `'safe'` or a positive integer when creating the client.
+
+## Watch for a payment
+
+When you don't have a transaction hash, pass the first block to search (`bigint`, inclusive) recorded when the order was created.
+
+```ts
+const stop = client.watchPayment({
+  to: merchantAddress,
+  token: usdc,
+  amount: '1',
+  fromBlock: orderStartBlock,
+  onPayment: ({ txId, eventIndex, blockNumber }) => {
+    console.log(txId, eventIndex, blockNumber);
+  },
+  onError: (error) => console.error(error),
+});
+```
+
+The watcher checks the recipient, token, exact amount, receipt and client confirmation policy (default `finalized`). It stops after one verified match. Call `stop()` on cancellation, expiry or cleanup.
+
+Set `pollingInterval` in milliseconds (default 4000). RPC errors go to `onError` and the watcher retries. If `onPayment` throws or rejects, the watcher reports the error without repeating delivery.
+
+Overlapping orders with identical payment details cannot be distinguished. Match payments to orders in your app and deduplicate by chain ID, transaction hash and log index.
