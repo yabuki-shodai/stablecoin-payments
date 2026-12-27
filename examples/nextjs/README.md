@@ -1,50 +1,56 @@
-# Next.jsで試すJPYC・USDCのQR決済
+# QR payments with JPYC and USDC in Next.js
 
-SDKの使い方は [lib/payment.ts](src/lib/payment.ts)、通貨選択からQR表示、入金確認までの流れは [components/payment.tsx](src/components/payment.tsx) で確認できます。
+**English** · [日本語](README.ja.md) · [SDK overview](../../README.md)
 
-| 読む場所                                   | 処理                                                                                |
-| ------------------------------------------ | ----------------------------------------------------------------------------------- |
-| [初期化](src/lib/payment.ts#L6)            | チェーンと必要な承認数を指定して `EvmClient` を作る                                 |
-| [createPaymentUri](src/lib/payment.ts#L14) | SDKの `parseAmount()` で金額を最小単位に変換し、送金先と一緒にQRコード用のURIにする |
-| [checkPayment](src/lib/payment.ts#L21)     | 取引ハッシュがあれば、SDKの `verifyPayment()` で受取先・トークン・金額を検証する    |
-| [findPayment](src/lib/payment.ts#L71)      | 取引ハッシュがまだなければ、viemで注文開始後の `Transfer` イベントを探す            |
+This example uses the SDK to verify payments for digital art. Buyers scan a QR code with their wallet. They don't need to connect a wallet to the app or enter a transaction hash.
 
-外部ウォレットからアプリに取引ハッシュは返りません。送金を検出したらハッシュを保存し、次の確認でSDKを呼びます。`pending` の間は待機し、`verified` で注文期間とイベントが一致したら購入履歴に追加します。
+## Run the example
 
-## 起動
-
-リポジトリのルートで実行します。
+From the repository root, install the dependencies for the SDK and the app.
 
 ```sh
 npm ci
 npm ci --prefix examples/nextjs
 ```
 
-`examples/nextjs/.env.local` に次の2行を記入し、受取先を自分の公開アドレスに置き換えてください。秘密鍵は不要です。
+Create `examples/nextjs/.env.local` and replace the placeholder with your public receiving address. The app needs no private key.
 
 ```dotenv
 NEXT_PUBLIC_CHAIN_ID=11155111
-NEXT_PUBLIC_MERCHANT_ADDRESS=0xここに受取先アドレスを記入
+NEXT_PUBLIC_MERCHANT_ADDRESS=0xYOUR_PUBLIC_ADDRESS
 ```
+
+The [network configuration](src/lib/config.ts) defaults to Sepolia (`11155111`). **Ethereum mainnet (`1`) uses real funds.** After changing these settings, restart the development server or rebuild the production app.
 
 ```sh
 npm run dev --prefix examples/nextjs
 ```
 
-1. [ギャラリー](http://localhost:3000)で作品を選び、支払いダイアログで JPYC または USDC を押すとQRコードが表示されます。
-2. ERC-20の送金リクエストに対応したウォレットで読み取り、ネットワーク、受取先、金額を確認して15分以内に送金します。アプリへのウォレット接続や取引ハッシュの入力は不要です。
-3. 入金を確認すると購入履歴が開きます。作品を選ぶと拡大表示できます。
+## Try a payment
 
-ダイアログを閉じてもページを開いている間は入金確認が続きます。再読み込み後は自動で確認を再開します。
+On Sepolia, get test [JPYC](https://faucet.jpyc.co.jp/) or [USDC](https://faucet.circle.com/) and some [ETH for gas](https://www.alchemy.com/faucets/ethereum-sepolia).
 
-[ネットワーク設定](src/lib/config.ts)は既定でSepolia（`11155111`）です。Ethereumメインネット（`1`）では実際の資金を使います。設定の変更後は開発サーバーを再起動してください。本番ビルドには再ビルドが必要です。
+1. Open the [gallery](http://localhost:3000), select an artwork, and choose **100 JPYC** or **1 USDC** to display the QR code.
+2. Scan the code with a wallet that supports ERC-20 payment requests. Check the network, recipient, and amount, then send the payment within 15 minutes.
+3. Once the app verifies the payment, **Purchases** opens. Select the artwork to view it at full size.
 
-## デモの制約
+The app keeps checking for payment while the page is open, even if you close the dialog. It resumes checking when you reload the page.
 
-- [進行中の注文と購入履歴](src/components/history.tsx)はブラウザに保存します。別のブラウザとは共有されません。
-- 同じ受取先に同じトークン・金額の送金が重なると、どの購入者の入金かを区別できません。本人確認や本番の商品の引き渡しにこの判定だけを使わないでください。
-- デモは1承認で購入履歴を更新します。ブロックの再編成で結果が変わる可能性があります。SDKの既定値は `finalized` です。
+## How it works
 
-## Sepoliaのテスト用トークン
+Start with [lib/payment.ts](src/lib/payment.ts) for the SDK calls and [components/payment.tsx](src/components/payment.tsx) for the payment dialog and polling.
 
-[JPYC](https://faucet.jpyc.co.jp/) または [USDC](https://faucet.circle.com/) と、ガス代用の [ETH](https://www.alchemy.com/faucets/ethereum-sepolia) を用意してください。
+| Code                                       | What it does                                                                                                      |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| [Initialization](src/lib/payment.ts#L7)    | Creates an `EvmClient` with the selected chain and confirmation count.                                            |
+| [createPaymentUri](src/lib/payment.ts#L14) | Uses `parseAmount()` to convert the amount to the token's smallest unit and builds a payment URI for the QR code. |
+| [findPayment](src/lib/payment.ts#L71)      | Uses viem to look for matching `Transfer` events after the order starts.                                          |
+| [checkPayment](src/lib/payment.ts#L21)     | Passes the transaction hash to `verifyPayment()` to check the recipient, token, and amount.                       |
+
+The wallet doesn't return a transaction hash to the app. The app saves the hash when it detects a transfer and calls the SDK on the next check. It retries while the status is `pending`. Once the status is `verified`, the app checks the event and order time window before recording the purchase.
+
+## Demo limitations
+
+- The app stores the [active order and purchase history](src/components/history.tsx) in the current browser. Other browsers don't share this data.
+- If two buyers send the same amount of the same token to the same address at overlapping times, the app can't tell who paid for which order. Do not rely on this check alone to identify buyers or fulfill orders in production.
+- The demo records a purchase after one confirmation. A chain reorganization can change the result. The SDK defaults to `finalized`.
