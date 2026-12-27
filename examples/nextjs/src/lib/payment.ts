@@ -1,10 +1,21 @@
-import { createPublicClient, http, isAddressEqual, parseAbiItem, type Hash } from 'viem';
+import {
+  createPublicClient,
+  http,
+  isAddressEqual,
+  erc20Abi,
+  isAddress,
+  isHash,
+  parseEventLogs,
+  TransactionReceiptNotFoundError,
+  BlockNotFoundError,
+} from 'viem';
 import { EvmClient, parseAmount } from '../../../../src/index.ts';
 import { chain, merchant, tokens } from './config';
 import { isPaymentUsed, type Order } from './products';
 
 // 1. SDKを初期化。デモでは1承認で画面を更新します。
-const client = new EvmClient({ chain, confirmations: 1 });
+const client = new EvmClient({ chain });
+const requiredConfirmations = 1n;
 const rpc = createPublicClient({
   chain,
   transport: http(undefined, { retryCount: 1, timeout: 10000 }),
@@ -17,28 +28,6 @@ export function createPaymentUri(order: Order) {
   return `ethereum:${token.address}@${chain.id}/transfer?address=${order.merchant}&uint256=${units}`;
 }
 
-// 3. QR決済では取引ハッシュが返らないため、viemで探してからSDKで検証します。
-export async function checkPayment(order: Order, purchases: Order[]) {
-  if (order.merchant !== merchant || order.chainId !== chain.id) throw new Error('Invalid order');
-  if (!order.txHash) return findPayment(order, purchases);
-
-  await assertChain();
-  const result = await client.verifyPayment({
-    to: order.merchant,
-    token: tokens[order.currency],
-    amount: order.amount,
-    txId: order.txHash,
-  });
-  if (result.status === 'pending') return;
-  if (result.status === 'failed') return result;
-
-  // SDKで確認できた入金を、この注文に紐付けます。
-  const match = await matchesOrder(order, order.txHash, result.eventIndex);
-  if (!match) return { status: 'failed', reason: 'Payment outside this order' } as const;
-  return { ...order, status: 'paid', eventIndex: result.eventIndex, paidAt: Date.now() } as const;
-}
-
-// 以下はviemによる取引の検出と注文期間の確認です。
 async function assertChain() {
   if ((await rpc.getChainId()) !== chain.id) throw new Error('Unexpected RPC chain');
 }
@@ -53,58 +42,96 @@ function withinOrder(order: Order, timestamp: bigint) {
   return time >= Math.floor(order.createdAt / 1000) * 1000 && time <= order.expiresAt;
 }
 
-async function matchesOrder(order: Order, hash: Hash, index: number) {
-  const receipt = await rpc.getTransactionReceipt({ hash });
-  const block = await rpc.getBlock({ blockNumber: receipt.blockNumber });
-  if (block.hash !== receipt.blockHash) throw new Error('Block changed during verification');
-  return (
-    receipt.blockNumber > BigInt(order.startBlock) &&
-    withinOrder(order, block.timestamp) &&
-    (order.eventIndex === null || order.eventIndex === index)
-  );
+// 3. SDKで候補を探し、次回の確認でアプリが取引と注文を照合します。
+export async function checkPayment(order: Order, purchases: Order[]) {
+  if (order.merchant !== merchant || order.chainId !== chain.id) throw new Error('Invalid order');
+  const { txHash, eventIndex } = order;
+  if (!txHash) return findCandidate(order, purchases);
+  if (
+    eventIndex === null ||
+    !Number.isSafeInteger(eventIndex) ||
+    eventIndex < 0 ||
+    isPaymentUsed(purchases, txHash, eventIndex)
+  )
+    return { status: 'failed' } as const;
+
+  await assertChain();
+  try {
+    const receipt = await rpc.getTransactionReceipt({ hash: txHash });
+    if (
+      receipt.transactionHash?.toLowerCase() !== txHash.toLowerCase() ||
+      !isHash(receipt.blockHash) ||
+      receipt.blockNumber == null ||
+      !receipt.status
+    ) {
+      throw new Error('Invalid receipt');
+    }
+    const latest = await rpc.getBlockNumber({ cacheTime: 0 });
+    if (latest - receipt.blockNumber + 1n < requiredConfirmations) return;
+    const block = await rpc.getBlock({ blockNumber: receipt.blockNumber });
+    if (block.number !== receipt.blockNumber || block.hash !== receipt.blockHash) return;
+    if (
+      receipt.status !== 'success' ||
+      block.number <= BigInt(order.startBlock) ||
+      !withinOrder(order, block.timestamp)
+    )
+      return { status: 'failed' } as const;
+
+    const token = tokens[order.currency];
+    const units = parseAmount(order.amount, token.decimals);
+    const events = parseEventLogs({
+      abi: erc20Abi,
+      eventName: 'Transfer',
+      strict: true,
+      logs: receipt.logs.filter(
+        (log) =>
+          !log.removed &&
+          log.logIndex === eventIndex &&
+          log.transactionHash?.toLowerCase() === txHash.toLowerCase() &&
+          log.blockHash === receipt.blockHash &&
+          log.blockNumber === receipt.blockNumber &&
+          isAddressEqual(log.address, token.address),
+      ),
+    });
+    const matches = events.some(
+      ({ args }) =>
+        isAddressEqual(args.to, order.merchant) &&
+        !isAddressEqual(args.from, order.merchant) &&
+        args.value === units,
+    );
+    if (!matches) return { status: 'failed' } as const;
+    return { ...order, status: 'paid', paidAt: Date.now() } as const;
+  } catch (error) {
+    if (error instanceof TransactionReceiptNotFoundError || error instanceof BlockNotFoundError)
+      return;
+    throw error;
+  }
 }
 
-const transfer = parseAbiItem(
-  'event Transfer(address indexed from,address indexed to,uint256 value)',
-);
-
-async function findPayment(order: Order, purchases: Order[]) {
-  const token = tokens[order.currency];
-  const units = parseAmount(order.amount, token.decimals);
+async function findCandidate(order: Order, purchases: Order[]) {
+  const fromBlock = BigInt(order.startBlock) + 1n;
   const head = await latestBlock();
-  for (let from = BigInt(order.startBlock) + 1n; from <= head; from += 100n) {
-    const to = from + 99n < head ? from + 99n : head;
-    const logs = await rpc.getLogs({
-      address: token.address,
-      event: transfer,
-      args: { to: order.merchant },
-      fromBlock: from,
-      toBlock: to,
-      strict: true,
-    });
-    for (const log of logs) {
-      if (
-        log.removed ||
-        log.args.value !== units ||
-        isAddressEqual(log.args.from, order.merchant) ||
-        !isAddressEqual(log.address, token.address) ||
-        !isAddressEqual(log.args.to, order.merchant) ||
-        log.blockNumber < from ||
-        isPaymentUsed(purchases, log.transactionHash, log.logIndex)
-      )
-        continue;
-      const block = await rpc.getBlock({ blockNumber: log.blockNumber });
-      if (block.hash === log.blockHash && withinOrder(order, block.timestamp))
-        return {
-          ...order,
-          status: 'confirming',
-          txHash: log.transactionHash,
-          eventIndex: log.logIndex,
-        } as const;
+  if (head < fromBlock) return;
+  const transfers = await client.findTransfers({
+    token: tokens[order.currency],
+    to: order.merchant,
+    amount: order.amount,
+    fromBlock,
+    toBlock: head,
+  });
+  for (const { txId, eventIndex, from, blockNumber, blockHash } of transfers) {
+    if (!isHash(txId) || !isAddress(from)) throw new Error('Invalid transfer');
+    if (isAddressEqual(from, order.merchant) || isPaymentUsed(purchases, txId, eventIndex))
+      continue;
+    const block = await rpc.getBlock({ blockNumber });
+    if (block.number !== blockNumber || block.hash !== blockHash)
+      throw new Error('Block changed during search');
+    if (withinOrder(order, block.timestamp)) {
+      return { ...order, status: 'confirming', txHash: txId, eventIndex } as const;
     }
-    if (Date.now() >= order.expiresAt) {
-      const block = await rpc.getBlock({ blockNumber: to });
-      if (Number(block.timestamp) * 1000 > order.expiresAt) return { status: 'expired' } as const;
-    }
+  }
+  if (Date.now() >= order.expiresAt) {
+    const block = await rpc.getBlock({ blockNumber: head });
+    if (Number(block.timestamp) * 1000 > order.expiresAt) return { status: 'expired' } as const;
   }
 }
