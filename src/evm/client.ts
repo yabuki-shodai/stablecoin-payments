@@ -3,10 +3,10 @@ import {
   createPublicClient,
   encodeFunctionData,
   erc20Abi,
+  getAbiItem,
   http,
   isAddressEqual,
   isHash,
-  parseAbiItem,
   parseEventLogs,
   TransactionReceiptNotFoundError,
   type Address,
@@ -36,9 +36,7 @@ export type EvmClientConfig = {
 
 export type EvmTransaction = { to: Address; data: Hex; value: bigint };
 
-const transfer = parseAbiItem(
-  'event Transfer(address indexed from, address indexed to, uint256 value)',
-);
+const transfer = getAbiItem({ abi: erc20Abi, name: 'Transfer' });
 
 export class EvmClient extends BaseClient<EvmTransaction> {
   private readonly rpc: PublicClient;
