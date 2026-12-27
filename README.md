@@ -40,6 +40,8 @@ const stop = client.watchPayment({
 
 The watcher checks the recipient, token, exact amount, receipt and client confirmation policy (default `finalized`). It stops after one verified match. Call `stop()` on cancellation, expiry or cleanup.
 
-Set `pollingInterval` in milliseconds (default 4000). RPC errors go to `onError` and the watcher retries. If `onPayment` throws or rejects, the watcher reports the error without repeating delivery.
+The watcher rechecks blocks with pending transfers while continuing to scan new blocks. If the last scanned block changes during a reorganization, the watcher scans again from `fromBlock`. Once the watcher stops, it no longer checks for reorganizations.
 
-Overlapping orders with identical payment details cannot be distinguished. Match payments to orders in your app and deduplicate by chain ID, transaction hash and log index.
+Set `pollingInterval` in milliseconds (default 4000). The watcher reports RPC errors to `onError` and retries even if the handler throws or rejects. If `onPayment` throws or rejects, the watcher reports the error without repeating delivery.
+
+Independent watchers can report the same transfer. The SDK cannot distinguish overlapping orders with identical payment details. Match payments to orders in your app and deduplicate by chain ID, transaction hash and log index.

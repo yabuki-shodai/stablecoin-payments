@@ -12,6 +12,7 @@ import {
   type Address,
   type Chain,
   type Hex,
+  type Hash,
   type PublicClient,
 } from 'viem';
 import { BaseClient } from '../core/client.ts';
@@ -35,6 +36,13 @@ export type EvmClientConfig = {
 };
 
 export type EvmTransaction = { to: Address; data: Hex; value: bigint };
+
+type PaymentWatch = {
+  target: ReturnType<typeof validatePayment>;
+  fromBlock: bigint;
+  last?: { number: bigint; hash: Hash; pending: Set<bigint> };
+  stopped: boolean;
+};
 
 const transfer = getAbiItem({ abi: erc20Abi, name: 'Transfer' });
 
@@ -90,79 +98,33 @@ export class EvmClient extends BaseClient<EvmTransaction> {
 
   watchPayment(params: WatchPaymentParams): () => void {
     const { fromBlock, pollingInterval = 4000, onPayment, onError } = params;
-    const payment = { to: params.to, token: { ...params.token }, amount: params.amount };
-    const { contract, recipient, units } = validatePayment(payment);
+    const target = validatePayment(params);
     if (typeof fromBlock !== 'bigint' || fromBlock < 0n) throw new RangeError('Invalid fromBlock');
     if (!Number.isInteger(pollingInterval) || pollingInterval < 1 || pollingInterval > 2147483647)
       throw new RangeError('Invalid pollingInterval');
     if (typeof onPayment !== 'function' || typeof onError !== 'function')
       throw new TypeError('Expected onPayment and onError callbacks');
 
-    let next = fromBlock;
-    let stopped = false;
+    const watch: PaymentWatch = { target, fromBlock, stopped: false };
     let timer: ReturnType<typeof setTimeout>;
     function stop() {
-      stopped = true;
+      watch.stopped = true;
       clearTimeout(timer);
     }
 
-    const scan = async () => {
-      if ((await this.rpc.getChainId()) !== this.rpc.chain?.id)
-        throw new Error('Unexpected RPC chain');
-      if (stopped) return;
-      // Only advance past blocks that meet the client's confirmation policy.
-      const latest =
-        typeof this.confirmations === 'number'
-          ? (await this.rpc.getBlockNumber({ cacheTime: 0 })) - BigInt(this.confirmations) + 1n
-          : (await this.rpc.getBlock({ blockTag: this.confirmations })).number;
-      if (latest == null) throw new Error('Missing block number');
-      while (!stopped && next <= latest) {
-        const end = next + 499n < latest ? next + 499n : latest;
-        const logs = await this.rpc.getLogs({
-          address: contract,
-          event: transfer,
-          args: { to: recipient },
-          fromBlock: next,
-          toBlock: end,
-          strict: true,
-        });
-        let retryFrom: bigint | undefined;
-        for (const log of logs) {
-          if (stopped) return;
-          if (
-            log.removed ||
-            !isAddressEqual(log.address, contract) ||
-            !isAddressEqual(log.args.to, recipient) ||
-            isAddressEqual(log.args.from, recipient) ||
-            log.args.value !== units
-          )
-            continue;
-          const { transactionHash: txId, logIndex: eventIndex, blockNumber } = log;
-          if (
-            !isHash(txId) ||
-            eventIndex == null ||
-            blockNumber == null ||
-            blockNumber < next ||
-            blockNumber > end
-          )
-            throw new Error('Invalid transfer log');
-          const candidate = { txId, eventIndex, blockNumber };
-          const result = await this.verifyTransfer({ ...payment, txId }, candidate);
-          if (result.status === 'verified') return candidate;
-          // Re-read pending blocks so a replacement transfer after a reorg can be found.
-          if (result.status === 'pending' && (retryFrom === undefined || blockNumber < retryFrom))
-            retryFrom = blockNumber;
-        }
-        next = retryFrom ?? end + 1n;
-        if (retryFrom !== undefined) return;
+    async function report(error: unknown) {
+      try {
+        await onError(error);
+      } catch {
+        // Handler failures must not stop polling or trigger another notification.
       }
-    };
+    }
 
-    async function poll() {
-      const match = await scan().catch((error: unknown) => {
-        if (!stopped) onError(error);
+    const poll = async () => {
+      const match = await this.findPayment(watch).catch((error: unknown) => {
+        if (!watch.stopped) void report(error);
       });
-      if (stopped) return;
+      if (watch.stopped) return;
       if (!match) {
         timer = setTimeout(poll, pollingInterval);
         return;
@@ -171,23 +133,109 @@ export class EvmClient extends BaseClient<EvmTransaction> {
       try {
         await onPayment(match);
       } catch (error) {
-        onError(error);
+        void report(error);
       }
-    }
+    };
     void poll();
     return stop;
   }
 
+  private async getConfirmedHead() {
+    if (typeof this.confirmations === 'number') {
+      const latest = await this.rpc.getBlockNumber({ cacheTime: 0 });
+      return { number: latest - BigInt(this.confirmations) + 1n, hash: undefined };
+    }
+    const head = await this.rpc.getBlock({ blockTag: this.confirmations });
+    if (head.number == null) throw new Error('Missing block number');
+    return { number: head.number, hash: head.hash };
+  }
+
+  private async findPayment(watch: PaymentWatch): Promise<WatchedPayment | undefined> {
+    if ((await this.rpc.getChainId()) !== this.rpc.chain?.id)
+      throw new Error('Unexpected RPC chain');
+    if (watch.stopped) return;
+    const head = await this.getConfirmedHead();
+    if (watch.stopped || head.number < watch.fromBlock) return;
+    const tip = head.hash ? head : await this.rpc.getBlock({ blockNumber: head.number });
+    if (tip.number !== head.number || !tip.hash || !isHash(tip.hash))
+      throw new Error('Invalid block in RPC response');
+
+    // A changed ancestor invalidates even ranges that contained no matching logs.
+    let last = watch.last;
+    if (last) {
+      const previous =
+        last.number < tip.number ? await this.rpc.getBlock({ blockNumber: last.number }) : tip;
+      if (previous.number !== last.number || previous.hash !== last.hash) last = undefined;
+    }
+
+    // Only commit the new cursor and retries after every RPC call succeeds.
+    const pending = new Set<bigint>();
+    for (const number of last?.pending ?? []) {
+      if (watch.stopped) return;
+      const match = await this.searchRange(watch, number, number, pending);
+      if (match) return match;
+    }
+    let next = last ? last.number + 1n : watch.fromBlock;
+    while (!watch.stopped && next <= tip.number) {
+      const end = next + 499n < tip.number ? next + 499n : tip.number;
+      const match = await this.searchRange(watch, next, end, pending);
+      if (match) return match;
+      next = end + 1n;
+    }
+    watch.last = { number: tip.number, hash: tip.hash, pending };
+  }
+
+  private async searchRange(
+    watch: PaymentWatch,
+    fromBlock: bigint,
+    toBlock: bigint,
+    pending: Set<bigint>,
+  ) {
+    const { contract, recipient, units } = watch.target;
+    const logs = await this.rpc.getLogs({
+      address: contract,
+      event: transfer,
+      args: { to: recipient },
+      fromBlock,
+      toBlock,
+      strict: true,
+    });
+    for (const log of logs) {
+      if (watch.stopped) return;
+      if (
+        log.removed ||
+        !isAddressEqual(log.address, contract) ||
+        !isAddressEqual(log.args.to, recipient) ||
+        isAddressEqual(log.args.from, recipient) ||
+        log.args.value !== units
+      )
+        continue;
+      const { transactionHash: txId, logIndex: eventIndex, blockNumber } = log;
+      if (
+        !isHash(txId) ||
+        !Number.isSafeInteger(eventIndex) ||
+        eventIndex < 0 ||
+        blockNumber == null ||
+        blockNumber < fromBlock ||
+        blockNumber > toBlock
+      )
+        throw new Error('Invalid transfer log');
+      const candidate = { txId, eventIndex, blockNumber };
+      const result = await this.verifyTransfer(watch.target, txId, candidate);
+      if (result.status === 'verified') return candidate;
+      if (result.status === 'pending') pending.add(blockNumber);
+    }
+  }
+
   async verifyPayment(params: VerificationParams): Promise<VerificationResult> {
-    return this.verifyTransfer(params);
+    return this.verifyTransfer(validatePayment(params), params.txId);
   }
 
   private async verifyTransfer(
-    params: VerificationParams,
+    { recipient, contract, units }: ReturnType<typeof validatePayment>,
+    txId: string,
     candidate?: WatchedPayment,
   ): Promise<VerificationResult> {
-    const { recipient, contract, units } = validatePayment(params);
-    const { txId } = params;
     if (!isHash(txId)) {
       throw new ValidationError('INVALID_TX_ID', 'Expected a transaction hash');
     }
@@ -208,16 +256,9 @@ export class EvmClient extends BaseClient<EvmTransaction> {
     }
     const { blockNumber } = receipt;
     if (candidate && candidate.blockNumber !== blockNumber) return { status: 'pending' };
-    let block;
-    if (typeof this.confirmations === 'number') {
-      const latest = await this.rpc.getBlockNumber({ cacheTime: 0 });
-      if (latest - blockNumber + 1n < BigInt(this.confirmations)) return { status: 'pending' };
-    } else {
-      const head = await this.rpc.getBlock({ blockTag: this.confirmations });
-      if (head.number == null) throw new Error('Incomplete RPC response');
-      if (head.number < blockNumber) return { status: 'pending' };
-      if (head.number === blockNumber) block = head;
-    }
+    const head = await this.getConfirmedHead();
+    if (head.number < blockNumber) return { status: 'pending' };
+    let block = head.number === blockNumber && head.hash !== undefined ? head : undefined;
     if (!block) {
       try {
         block = await this.rpc.getBlock({ blockNumber });
@@ -226,7 +267,7 @@ export class EvmClient extends BaseClient<EvmTransaction> {
         throw error;
       }
     }
-    if (block.number !== blockNumber || !isHash(block.hash))
+    if (block.number !== blockNumber || !block.hash || !isHash(block.hash))
       throw new Error('Invalid block in RPC response');
     if (block.hash.toLowerCase() !== receipt.blockHash.toLowerCase()) return { status: 'pending' };
 

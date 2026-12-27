@@ -50,8 +50,10 @@ function rpc(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
   const calls = vi.fn(async (_url: string, options: { body: string }) => {
-    const { id, method } = JSON.parse(options.body);
-    return Response.json({ jsonrpc: '2.0', id, result: await results[method] });
+    const { id, method, params } = JSON.parse(options.body);
+    const handler = results[method];
+    const result = typeof handler === 'function' ? handler(...params) : handler;
+    return Response.json({ jsonrpc: '2.0', id, result: await result });
   });
   vi.stubGlobal('fetch', calls);
   return { results, calls };
@@ -153,5 +155,116 @@ describe('watchPayment', () => {
   it('不正な開始位置と間隔を同期的に拒否する', () => {
     expect(() => client.watchPayment({ ...params, fromBlock: -1n })).toThrow(RangeError);
     expect(() => client.watchPayment({ ...params, pollingInterval: 0 })).toThrow(RangeError);
+  });
+
+  it.each([1, 'safe'] as const)(
+    '%s で検索済みの空ブロックが差し替わったら入金を検出する',
+    async (confirmations) => {
+      const old = { ...block, hash: '0x' + 'b'.repeat(64) };
+      const { results } = rpc({
+        eth_blockNumber: block.number,
+        eth_getBlockByNumber: old,
+        eth_getLogs: [],
+      });
+      new EvmClient({ chain: polygon, confirmations }).watchPayment(params);
+      await vi.advanceTimersByTimeAsync(50);
+      const head = { number: '0x11', hash: '0x' + 'd'.repeat(64) };
+      results.eth_blockNumber = head.number;
+      results.eth_getBlockByNumber = (height: string) => (height === block.number ? block : head);
+      results.eth_getLogs = ({ fromBlock }: { fromBlock: string }) =>
+        fromBlock === block.number ? [log] : [];
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(params.onPayment).toHaveBeenCalledExactlyOnceWith({
+        txId: log.transactionHash,
+        eventIndex: 7,
+        blockNumber: 16n,
+      });
+      expect(params.onError).not.toHaveBeenCalled();
+    },
+  );
+
+  it('先頭のレシートが pending でも次の500ブロックを検索する', async () => {
+    const later = { ...log, transactionHash: '0x' + 'b'.repeat(64), blockNumber: '0x204' };
+    rpc({
+      eth_getBlockByNumber: { ...block, number: later.blockNumber },
+      eth_getLogs: ({ fromBlock }: { fromBlock: string }) =>
+        fromBlock === block.number ? [log] : [later],
+      eth_getTransactionReceipt: (hash: string) =>
+        hash === later.transactionHash ? { ...later, status: '0x1', logs: [later] } : null,
+    });
+    client.watchPayment(params);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(params.onPayment).toHaveBeenCalledExactlyOnceWith({
+      txId: later.transactionHash,
+      eventIndex: 7,
+      blockNumber: 516n,
+    });
+    expect(params.onError).not.toHaveBeenCalled();
+  });
+
+  it('再確認時は pending のブロックだけを再検索する', async () => {
+    const getLogs = vi.fn(() => [log]);
+    const { results } = rpc({
+      eth_getLogs: getLogs,
+      eth_getTransactionReceipt: null,
+      eth_getBlockByNumber: (height: string) =>
+        height === block.number ? block : { ...block, number: '0x20' },
+    });
+    client.watchPayment(params);
+    await vi.advanceTimersByTimeAsync(50);
+    results.eth_getTransactionReceipt = receipt;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(getLogs).toHaveBeenLastCalledWith(
+      expect.objectContaining({ fromBlock: '0x10', toBlock: '0x10' }),
+    );
+    expect(params.onPayment).toHaveBeenCalledTimes(1);
+  });
+
+  it('再確認中にRPCエラーが発生しても未確認のブロックを保持する', async () => {
+    const { results } = rpc({ eth_getTransactionReceipt: null });
+    const onError = vi.fn(() => {
+      results.eth_getTransactionReceipt = receipt;
+    });
+    client.watchPayment({ ...params, onError });
+    await vi.advanceTimersByTimeAsync(50);
+    results.eth_getTransactionReceipt = () => Promise.reject(new Error('offline'));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(params.onPayment).toHaveBeenCalledTimes(1);
+  });
+
+  it('同じ条件の監視はそれぞれ独立して一度だけ通知する', async () => {
+    rpc();
+    const onPayment = vi.fn();
+    client.watchPayment(params);
+    client.watchPayment({ ...params, onPayment });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(params.onPayment).toHaveBeenCalledTimes(1);
+    expect(onPayment).toHaveBeenCalledExactlyOnceWith(params.onPayment.mock.calls[0]![0]);
+  });
+
+  it.each(['throw', 'reject'])('onError が %s しても監視を続ける', async (mode) => {
+    const { results } = rpc({ eth_chainId: '0x1' });
+    const onError = vi.fn(() => {
+      if (mode === 'throw') throw new Error('callback');
+      return Promise.reject(new Error('callback'));
+    });
+    client.watchPayment({ ...params, onError });
+    await vi.advanceTimersByTimeAsync(50);
+    results.eth_chainId = '0x89';
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(params.onPayment).toHaveBeenCalledTimes(1);
+  });
+
+  it('入金通知とエラー通知が両方失敗しても再通知しない', async () => {
+    rpc();
+    const onPayment = vi.fn().mockRejectedValue(new Error('delivery'));
+    const onError = vi.fn().mockRejectedValue(new Error('callback'));
+    client.watchPayment({ ...params, onPayment, onError });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(onPayment).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledExactlyOnceWith(new Error('delivery'));
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
