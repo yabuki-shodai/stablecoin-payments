@@ -20,10 +20,12 @@ import type {
   PaymentParams,
   VerificationParams,
   VerificationResult,
+  WatchedPayment,
+  WatchPaymentParams,
 } from '../types/index.ts';
 import { formatAmount } from '../utils/formatAmount.ts';
 import { validateAddress, validatePayment, validateToken } from './utils/index.ts';
-import { watchPayment, type WatchedPayment, type WatchPaymentParams } from './watchPayment.ts';
+import { watchPayment } from './watchPayment.ts';
 
 export type EvmClientConfig = {
   chain: Chain;

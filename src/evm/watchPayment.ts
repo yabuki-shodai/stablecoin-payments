@@ -1,16 +1,11 @@
-import { isAddressEqual, isHash, parseAbiItem, type Hash, type PublicClient } from 'viem';
-import type { PaymentParams, VerificationParams, VerificationResult } from '../types/index.ts';
+import { isAddressEqual, isHash, parseAbiItem, type PublicClient } from 'viem';
+import type {
+  VerificationParams,
+  VerificationResult,
+  WatchedPayment,
+  WatchPaymentParams,
+} from '../types/index.ts';
 import { validatePayment } from './utils/index.ts';
-
-export type WatchedPayment = { txId: Hash; eventIndex: number; blockNumber: bigint };
-
-export type WatchPaymentParams = PaymentParams & {
-  /** First block to search, inclusive. */
-  fromBlock: bigint;
-  pollingInterval?: number;
-  onPayment: (payment: WatchedPayment) => void | Promise<void>;
-  onError: (error: unknown) => void;
-};
 
 const transfer = parseAbiItem(
   'event Transfer(address indexed from, address indexed to, uint256 value)',

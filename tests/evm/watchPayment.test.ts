@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pad, toHex } from 'viem';
 import { polygon } from 'viem/chains';
-import { EvmClient } from '../../src/index.ts';
+import { type BaseClient, EvmClient, type EvmTransaction } from '../../src/index.ts';
 
 const to = '0x2222222222222222222222222222222222222222';
 const from = '0x3333333333333333333333333333333333333333';
@@ -36,7 +36,10 @@ const params = {
   onPayment: vi.fn(),
   onError: vi.fn(),
 };
-const client = new EvmClient({ chain: polygon, rpcUrl: 'https://rpc.invalid' });
+const client: BaseClient<EvmTransaction> = new EvmClient({
+  chain: polygon,
+  rpcUrl: 'https://rpc.invalid',
+});
 
 function rpc(overrides: Record<string, unknown> = {}) {
   const results: Record<string, unknown> = {
