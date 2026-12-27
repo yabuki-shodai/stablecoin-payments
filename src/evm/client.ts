@@ -1,13 +1,12 @@
 import {
-  BlockNotFoundError,
   createPublicClient,
   encodeFunctionData,
   erc20Abi,
+  getAbiItem,
   http,
   isAddressEqual,
   isHash,
-  parseEventLogs,
-  TransactionReceiptNotFoundError,
+  maxUint256,
   type Address,
   type Chain,
   type Hex,
@@ -17,18 +16,26 @@ import { BaseClient } from '../core/client.ts';
 import { ValidationError } from '../errors/validationError.ts';
 import type {
   BalanceParams,
+  FindTransfersParams,
   PaymentParams,
-  VerificationParams,
-  VerificationResult,
+  Transfer,
 } from '../types/index.ts';
 import { formatAmount } from '../utils/formatAmount.ts';
-import { validateAddress, validatePayment, validateToken } from './utils/index.ts';
+import { parseAmount } from '../utils/parseAmount.ts';
+import {
+  validateAddress,
+  validateBlockRange,
+  validatePayment,
+  validateToken,
+} from './utils/index.ts';
+
+const TRANSFER_EVENT = getAbiItem({ abi: erc20Abi, name: 'Transfer' });
+const LOG_BATCH_SIZE = 500n;
 
 export type EvmClientConfig = {
   chain: Chain;
   rpcUrl?: string;
   timeout?: number;
-  confirmations?: number | 'safe' | 'finalized';
 };
 
 export type EvmTransaction = { to: Address; data: Hex; value: bigint };
@@ -36,22 +43,8 @@ export type EvmTransaction = { to: Address; data: Hex; value: bigint };
 export class EvmClient extends BaseClient<EvmTransaction> {
   private readonly rpc: PublicClient;
 
-  private readonly confirmations: NonNullable<EvmClientConfig['confirmations']>;
-
   constructor(config: EvmClientConfig) {
     super();
-    const { confirmations = 'finalized' } = config;
-    if (
-      confirmations !== 'safe' &&
-      confirmations !== 'finalized' &&
-      (!Number.isSafeInteger(confirmations) || confirmations < 1)
-    ) {
-      throw new ValidationError(
-        'INVALID_CONFIRMATIONS',
-        'Expected a positive safe integer, safe or finalized',
-      );
-    }
-    this.confirmations = confirmations;
     this.rpc = createPublicClient({
       chain: config.chain,
       transport: http(config.rpcUrl, { timeout: config.timeout ?? 30_000 }),
@@ -83,67 +76,83 @@ export class EvmClient extends BaseClient<EvmTransaction> {
     return formatAmount(balance, token.decimals);
   }
 
-  async verifyPayment(params: VerificationParams): Promise<VerificationResult> {
-    const { recipient, contract, units } = validatePayment(params);
-    const { txId } = params;
-    if (!isHash(txId)) {
-      throw new ValidationError('INVALID_TX_ID', 'Expected a transaction hash');
+  async findTransfers(params: FindTransfersParams): Promise<Transfer[]> {
+    const { token, from, to, amount, fromBlock, toBlock } = params;
+    const contract = validateToken(token);
+    validateBlockRange(fromBlock, toBlock);
+    if (from === undefined && to === undefined) {
+      throw new ValidationError('MISSING_TRANSFER_FILTER', 'Expected from or to');
+    }
+    const sender = from === undefined ? undefined : validateAddress(from, { allowZero: true });
+    const recipient = to === undefined ? undefined : validateAddress(to, { allowZero: true });
+    const units = amount === undefined ? undefined : parseAmount(amount, token.decimals);
+    if (units !== undefined && units > maxUint256) {
+      throw new ValidationError('AMOUNT_OUT_OF_RANGE', 'Amount exceeds uint256');
     }
 
-    let receipt;
-    try {
-      receipt = await this.rpc.getTransactionReceipt({ hash: txId });
-    } catch (error) {
-      if (error instanceof TransactionReceiptNotFoundError) return { status: 'pending' };
-      throw error;
+    if ((await this.rpc.getChainId()) !== this.rpc.chain?.id) {
+      throw new Error('Unexpected RPC chain');
+    }
+    const searchEndBlock = toBlock ?? (await this.rpc.getBlockNumber({ cacheTime: 0 }));
+    if (typeof searchEndBlock !== 'bigint' || searchEndBlock < 0n) {
+      throw new Error('Invalid latest block number in RPC response');
     }
 
-    if (receipt.blockNumber == null || !isHash(receipt.blockHash) || !receipt.status) {
-      throw new Error('Incomplete RPC response');
-    }
-    if (receipt.transactionHash?.toLowerCase() !== txId.toLowerCase()) {
-      throw new Error('Transaction hash mismatch in RPC response');
-    }
-    const { blockNumber } = receipt;
-    let block;
-    if (typeof this.confirmations === 'number') {
-      const latest = await this.rpc.getBlockNumber({ cacheTime: 0 });
-      if (latest - blockNumber + 1n < BigInt(this.confirmations)) return { status: 'pending' };
-    } else {
-      const head = await this.rpc.getBlock({ blockTag: this.confirmations });
-      if (head.number == null) throw new Error('Incomplete RPC response');
-      if (head.number < blockNumber) return { status: 'pending' };
-      if (head.number === blockNumber) block = head;
-    }
-    if (!block) {
-      try {
-        block = await this.rpc.getBlock({ blockNumber });
-      } catch (error) {
-        if (error instanceof BlockNotFoundError) return { status: 'pending' };
-        throw error;
+    const transfers: Transfer[] = [];
+    for (
+      let batchFromBlock = fromBlock;
+      batchFromBlock <= searchEndBlock;
+      batchFromBlock += LOG_BATCH_SIZE
+    ) {
+      const batchLimit = batchFromBlock + LOG_BATCH_SIZE - 1n;
+      const batchToBlock = batchLimit < searchEndBlock ? batchLimit : searchEndBlock;
+      const logs = await this.rpc.getLogs({
+        address: contract,
+        event: TRANSFER_EVENT,
+        args: { from: sender, to: recipient },
+        strict: true,
+        fromBlock: batchFromBlock,
+        toBlock: batchToBlock,
+      });
+
+      for (const log of logs) {
+        if (log.removed) continue;
+        const { transactionHash, blockHash, blockNumber, logIndex, args } = log;
+        if (
+          !isHash(transactionHash) ||
+          !isHash(blockHash) ||
+          typeof blockNumber !== 'bigint' ||
+          blockNumber < batchFromBlock ||
+          blockNumber > batchToBlock ||
+          !Number.isSafeInteger(logIndex) ||
+          logIndex < 0
+        ) {
+          throw new Error('Invalid transfer log in RPC response');
+        }
+        if (
+          !isAddressEqual(log.address, contract) ||
+          (sender && !isAddressEqual(args.from, sender)) ||
+          (recipient && !isAddressEqual(args.to, recipient)) ||
+          (units !== undefined && args.value !== units)
+        )
+          continue;
+
+        transfers.push({
+          txId: transactionHash,
+          eventIndex: logIndex,
+          blockNumber,
+          blockHash,
+          from: args.from,
+          to: args.to,
+          amount: formatAmount(args.value, token.decimals),
+          token,
+        });
       }
     }
-    if (block.number !== blockNumber || !isHash(block.hash))
-      throw new Error('Invalid block in RPC response');
-    if (block.hash.toLowerCase() !== receipt.blockHash.toLowerCase()) return { status: 'pending' };
 
-    if (receipt.status === 'reverted') {
-      return { status: 'failed', reason: 'Transaction reverted' };
-    }
-
-    const transfers = parseEventLogs({
-      abi: erc20Abi,
-      eventName: 'Transfer',
-      logs: receipt.logs.filter((log) => !log.removed && isAddressEqual(log.address, contract)),
+    return transfers.sort((a, b) => {
+      if (a.blockNumber === b.blockNumber) return a.eventIndex - b.eventIndex;
+      return a.blockNumber < b.blockNumber ? -1 : 1;
     });
-    const match = transfers.find(
-      ({ args }) =>
-        isAddressEqual(args.to, recipient) &&
-        !isAddressEqual(args.from, recipient) &&
-        args.value === units,
-    );
-    if (!match) return { status: 'failed', reason: 'No matching transfer' };
-    if (match.logIndex == null) throw new Error('Missing transfer log index');
-    return { status: 'verified', eventIndex: match.logIndex };
   }
 }
