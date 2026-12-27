@@ -1,4 +1,5 @@
 import {
+  BlockNotFoundError,
   createPublicClient,
   encodeFunctionData,
   erc20Abi,
@@ -27,6 +28,7 @@ export type EvmClientConfig = {
   chain: Chain;
   rpcUrl?: string;
   timeout?: number;
+  confirmations?: number | 'safe' | 'finalized';
 };
 
 export type EvmTransaction = { to: Address; data: Hex; value: bigint };
@@ -34,8 +36,22 @@ export type EvmTransaction = { to: Address; data: Hex; value: bigint };
 export class EvmClient extends BaseClient<EvmTransaction> {
   private readonly rpc: PublicClient;
 
+  private readonly confirmations: NonNullable<EvmClientConfig['confirmations']>;
+
   constructor(config: EvmClientConfig) {
     super();
+    const { confirmations = 'finalized' } = config;
+    if (
+      confirmations !== 'safe' &&
+      confirmations !== 'finalized' &&
+      (!Number.isSafeInteger(confirmations) || confirmations < 1)
+    ) {
+      throw new ValidationError(
+        'INVALID_CONFIRMATIONS',
+        'Expected a positive safe integer, safe or finalized',
+      );
+    }
+    this.confirmations = confirmations;
     this.rpc = createPublicClient({
       chain: config.chain,
       transport: http(config.rpcUrl, { timeout: config.timeout ?? 30_000 }),
@@ -74,7 +90,6 @@ export class EvmClient extends BaseClient<EvmTransaction> {
       throw new ValidationError('INVALID_TX_ID', 'Expected a transaction hash');
     }
 
-    const finalized = await this.rpc.getBlock({ blockTag: 'finalized' });
     let receipt;
     try {
       receipt = await this.rpc.getTransactionReceipt({ hash: txId });
@@ -83,13 +98,35 @@ export class EvmClient extends BaseClient<EvmTransaction> {
       throw error;
     }
 
-    if (finalized.number == null || receipt.blockNumber == null || !receipt.status) {
+    if (receipt.blockNumber == null || !isHash(receipt.blockHash) || !receipt.status) {
       throw new Error('Incomplete RPC response');
     }
     if (receipt.transactionHash?.toLowerCase() !== txId.toLowerCase()) {
       throw new Error('Transaction hash mismatch in RPC response');
     }
-    if (receipt.blockNumber > finalized.number) return { status: 'pending' };
+    const { blockNumber } = receipt;
+    let block;
+    if (typeof this.confirmations === 'number') {
+      const latest = await this.rpc.getBlockNumber({ cacheTime: 0 });
+      if (latest - blockNumber + 1n < BigInt(this.confirmations)) return { status: 'pending' };
+    } else {
+      const head = await this.rpc.getBlock({ blockTag: this.confirmations });
+      if (head.number == null) throw new Error('Incomplete RPC response');
+      if (head.number < blockNumber) return { status: 'pending' };
+      if (head.number === blockNumber) block = head;
+    }
+    if (!block) {
+      try {
+        block = await this.rpc.getBlock({ blockNumber });
+      } catch (error) {
+        if (error instanceof BlockNotFoundError) return { status: 'pending' };
+        throw error;
+      }
+    }
+    if (block.number !== blockNumber || !isHash(block.hash))
+      throw new Error('Invalid block in RPC response');
+    if (block.hash.toLowerCase() !== receipt.blockHash.toLowerCase()) return { status: 'pending' };
+
     if (receipt.status === 'reverted') {
       return { status: 'failed', reason: 'Transaction reverted' };
     }
